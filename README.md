@@ -19,6 +19,8 @@ phrase to a real HPO ID.
 > hosted APIs that your institution allows for the data in question (HIPAA, GDPR, IRB
 > requirements). Checkpoint files contain note text and must be protected the same way.
 
+Pypi Package: https://pypi.org/project/RAG-HPO/
+
 ---
 
 ## How it works
