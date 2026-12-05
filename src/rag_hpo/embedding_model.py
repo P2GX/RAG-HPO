@@ -33,6 +33,13 @@ class EmbeddingModel(ABC):
         """Embed search queries. Same as encode() unless a model needs otherwise."""
         return self.encode(texts, batch_size)
 
+    @staticmethod
+    def _as_list(texts: Sequence[str]) -> list[str]:
+        """A bare string is one text, not a sequence of characters."""
+        if isinstance(texts, str):
+            return [texts]
+        return list(texts)
+
     @property
     @abstractmethod
     def dim(self) -> int:
@@ -61,7 +68,7 @@ class SentenceTransformerModel(EmbeddingModel):
     def encode(self, texts: Sequence[str], batch_size: int = 64) -> Embeddings:
         """Embed documents. Returns shape (n, dim), L2-normalized."""
         vecs: np.ndarray = self._model.encode(
-            list(texts),
+            self._as_list(texts),
             batch_size=batch_size,
             normalize_embeddings=True,
             convert_to_numpy=True,
@@ -93,7 +100,7 @@ class FastEmbedModel(EmbeddingModel):
     def encode(self, texts: Sequence[str], batch_size: int = 64) -> Embeddings:
         """Embed documents. Returns shape (n, dim), L2-normalized."""
         vecs: Iterable[np.ndarray] = self._model.embed(
-            list(texts), batch_size=batch_size
+            self._as_list(texts), batch_size=batch_size
         )
         return self._stack(vecs)
 
@@ -101,7 +108,7 @@ class FastEmbedModel(EmbeddingModel):
         """Embed search queries. Same as encode() unless a model needs otherwise."""
         # Applies the model's query prefix (matters for BGE retrieval)
         vecs: Iterable[np.ndarray] = self._model.query_embed(
-            list(texts), batch_size=batch_size
+            self._as_list(texts), batch_size=batch_size
         )
         return self._stack(vecs)
 

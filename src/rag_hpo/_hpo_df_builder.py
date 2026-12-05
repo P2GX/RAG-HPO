@@ -22,9 +22,7 @@ class HPODataframeBuilder:
             else list(self._ontology.terms())
         )
 
-        for term in terms:
-            if term.obsolete:
-                continue
+        terms = [t for t in terms if not t.obsolete]
 
         for term in terms:
             hp_id = term.id

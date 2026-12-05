@@ -456,7 +456,7 @@ class RAGHPO:
 
     def _embed_query(self, text: str, metric: str = "cosine"):
         vec = np.ascontiguousarray(
-            np.asarray(self._embedding_model.encode(text), dtype=np.float32)
+            np.asarray(self._embedding_model.encode_queries([text]), dtype=np.float32)
         )
         if vec.ndim == 1:
             vec = vec.reshape(1, -1)
