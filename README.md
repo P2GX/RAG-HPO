@@ -127,6 +127,66 @@ llm = LLMClient.groq(api_key=os.environ["GROQ_API_KEY"])  # llama-3.3-70b-versat
 `LLMClient.groq()` applies Groq's free-tier limits: 30 requests per minute and 500,000
 tokens per day.
 
+### Reproducing the published pipeline (`PipelineConfig.paper()`)
+
+By default this package runs the July 2025 rewrite of the original notebook. The
+numbers in Garcia et al., *Genome Medicine* 2025, were produced with the earlier
+pipeline (PoseyPod/RAG-HPO, Dec 2024 – Apr 2025), which differs in its prompts,
+embedding model, vector database, retrieval, local matching and mapping step.
+`PipelineConfig.paper()` reproduces that pipeline:
+
+| | `current()` (default) | `paper()` |
+|---|---|---|
+| Prompts | categorised phenotypes; JSON mapping (one ID or null) | 2024 prompts: `{"findings": [...]}`; free-text mapping |
+| Vector database | label + synonyms, one row per path to the root | the paper's published phrase dictionary (58,558 phrases), one row per phrase |
+| Retrieval | 500 nearest rows, 15 distinct HPO terms | 800 nearest rows, 20 distinct (phrase, ID) pairs; no BGE query prefix |
+| Local matching | bag-of-words, substring, fuzzy ≥ 80 | exact match against the phrase's own candidates |
+| Mapping output | one HPO ID | every HP ID in the reply (one `Hit` each) |
+| Note cleaning | ASCII only | none |
+
+```python
+from rag_hpo.config import PipelineConfig
+from rag_hpo.embedding_model import FastEmbedModel
+
+config = PipelineConfig.paper()
+embedding_model = FastEmbedModel("BAAI/bge-small-en-v1.5")
+# The paper sent no response_format and used a low temperature (notebook default 0.2).
+llm = LLMClient(model_name=..., endpoint=..., json_mode=False, temperature=0.2)
+
+rag = RAGHPO.inti_and_create_embeddings(
+    ontology, embedding_model, llm,
+    hp_meta_file=Path("hpo_meta_paper.json"),
+    emb_file=Path("hpo_embedded_paper.npz"),
+    config=config,            # builds the database from the paper's dictionary
+)
+# later runs
+rag = RAGHPO(embedding_model, llm, "hpo_meta_paper.json", "hpo_embedded_paper.npz",
+             config=config)
+```
+
+Individual settings can be changed, e.g. `PipelineConfig.paper().with_(restrict_to_candidates=True)`
+to drop returned IDs that were not among the candidates. Loading a database built for
+the other variant logs a warning.
+
+#### The paper's phrase dictionary
+
+The vector database of the paper is published as Additional file 1 of the article
+(`13073_2025_1521_MOESM1_ESM.csv`, 171 MB). It is licensed with the article under
+CC BY-NC-ND 4.0, so it is not shipped with this package. On first use it is downloaded
+from the publisher, checked against its SHA-256 checksum and cached in
+`~/.cache/rag_hpo` (or `$RAG_HPO_CACHE`). Without internet access, download it
+yourself and either pass its path (`dictionary="path/to/file.csv"`), set
+`RAG_HPO_PAPER_DICTIONARY`, or copy it into the cache directory under its original name.
+
+Only the `HP_ID` and `info` columns are read; the spreadsheet export also has blank
+rows, lineage cells split across columns and lines, and 10 phrases lost as `#NAME?`,
+which are skipped. The dictionary holds the HPO labels, synonyms and definitions of
+that time, the LLM-generated phrases of `HPO_addons.csv` and a few hundred more. Some
+of its IDs are obsolete in current HPO releases.
+
+`dictionary=None` rebuilds a similar table from the ontology you pass plus the bundled
+`HPO_addons.csv` (3,079 phrases, from PoseyPod/RAG-HPO, MIT licence).
+
 ## Output
 
 `extract()` returns a `dict[str, list[Hit]]` where the key represents a patient.

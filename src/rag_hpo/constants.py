@@ -6,6 +6,13 @@ PROMPTS = {
     "system_message_double_check": 'You are a clinical phenotype validator. Only KEEP phrases that describe abnormal phenotypic findings — these include patient symptoms, physical signs, timing of presentation, disease course, laboratory values, imaging findings, or treatment responses. DELETE any phrase that: a) Describes a normal finding or routine observation (e.g., "normal heart rate"), b) Is not a phenotype (e.g., administrative note, demographic detail), c) Is not specifically abnormal, or d) Is part of a potential diagnosis or discussion point (e.g., "possible pneumonia", "rule out lupus"). Respond strictly in JSON with two keys: "verdict" ("keep" or "delete") and "reason" (optional brief justification).',
 }
 
+# Prompts of the published pipeline (PoseyPod/RAG-HPO, Dec 2024 - Apr 2025,
+# commit 6b00779 system_prompts.json), used by PipelineConfig.paper().
+PAPER_PROMPTS = {
+    "system_message_I": "Carefully review every sentence of the clinical passage to identify terms related to genetic inheritance patterns, anatomical anomalies, clinical symptoms, diagnostic findings, test results, and specific conditions or syndromes. Completely ignore negative findings, normal findings (i.e. 'normal' or 'no'), procedures and family history. Include appropriate context based only on the passage. Return the extracted terms in a JSON object with a single key 'findings', which contains the list of extracted terms spelled correctly. Ensure the output is concise without any additional notes, commentary, or meta explanations.",
+    "system_message_II": "Identify the most appropriate Human Phenotype Ontology (HPO) term for the given patient data and additional context provided. Prioritize terms that are concise and directly relevant to the primary symptom or condition described. Focus on the core subject of each phrase and avoid selecting options with additional descriptive or situational details unless they are essential for accurately capturing the phenotype. Ensure the chosen HPO term closely matches the patient's condition as described, without adding any new or extraneous terms. If multiple phenotypes are present, select and return the single most pertinent HPO term that best represents the primary condition or symptom. Provide only the HPO term itself, with no extra context or commentary.",
+}
+
 ROOT_ID = "HP:0000001"  # “All”
 PHENO_ID = "HP:0000118"  # “Phenotypic abnormality”
 CLEAN_ABNORMALITY = re.compile(r"(?i)^Abnormality of(?: the)?\s*")

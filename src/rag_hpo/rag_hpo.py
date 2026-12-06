@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+import string
 import time
 import unicodedata
 from collections import defaultdict
@@ -18,7 +19,7 @@ from tabulate import tabulate
 
 from rag_hpo._macos import limit_openmp
 from rag_hpo.checkpoint_store import CheckpointStore
-from rag_hpo.constants import PROMPTS
+from rag_hpo.config import PipelineConfig
 from rag_hpo.embedder import Embedder
 from rag_hpo.embedding_model import EmbeddingModel
 from rag_hpo.hit import Hit
@@ -44,6 +45,17 @@ _FINDING_COLS = [
     "original_sentence",
     "patient_id",
 ]
+_HP_ID_PATTERN = re.compile(r"HP:\d+")
+_PUNCT_TABLE = str.maketrans("", "", string.punctuation)
+_PAPER_CONTEXT_HEADER = (
+    "Context: The following related information is available to assist in "
+    "determining the appropriate HPO terms:"
+)
+
+
+def _paper_match_clean(text: str) -> str:
+    """Text cleaning of the paper-era exact-match step: lower case, no punctuation."""
+    return text.lower().translate(_PUNCT_TABLE).strip()
 
 
 class RAGHPO:
@@ -53,8 +65,16 @@ class RAGHPO:
         llm_client: ILLMClient,
         meta_path: Path | str = "hpo_meta.json",
         vec_path: Path | str = "hpo_embedded.npz",
+        config: PipelineConfig | None = None,
     ):
+        """
+        config:
+            Pipeline settings. Defaults to ``PipelineConfig.current()``; use
+            ``PipelineConfig.paper()`` (with a vector database built with
+            ``variant="paper"``) to reproduce the published benchmark.
+        """
         limit_openmp()
+        self._config = config or PipelineConfig.current()
         self._embedding_model = embedding_model
         self._llm_client = llm_client
         self._meta_path = Path(meta_path)
@@ -73,6 +93,9 @@ class RAGHPO:
         llm_client: ILLMClient,
         hp_meta_file: Path,
         emb_file: Path,
+        config: PipelineConfig | None = None,
+        dictionary: Path | str | None = "published",
+        addons_csv: Path | str | None = "bundled",
     ) -> Self:
         """
         Build the HPO vector database from an ontology and return a ready-to-use instance.
@@ -95,18 +118,35 @@ class RAGHPO:
         Returns:
             A ``RAGHPO`` instance configured to use the newly written files.
 
+            config: Pipeline settings; ``config.variant`` decides how the vector
+                database is built. Defaults to ``PipelineConfig.current()``.
+            dictionary: ``variant="paper"`` only. Phrase source: the dictionary
+                published with the paper (``"published"``, downloaded and cached on
+                first use), a local copy of it (a path), or ``None`` to rebuild the
+                phrases from the ontology (see ``Embedder.build_vector_db``).
+            addons_csv: Extra phrases for ``variant="paper"`` with
+                ``dictionary=None``.
+
         Note:
             Existing files at ``hp_meta_file`` and ``emb_file`` are overwritten.
         """
+        config = config or PipelineConfig.current()
         embedder = Embedder(embedding_model)
-        embedder.build_vector_db(ontology, hp_meta_file, emb_file)
-        return cls(embedding_model, llm_client, hp_meta_file, emb_file)
+        embedder.build_vector_db(
+            ontology,
+            hp_meta_file,
+            emb_file,
+            variant=config.variant,
+            addons_csv=addons_csv,
+            dictionary=dictionary,
+        )
+        return cls(embedding_model, llm_client, hp_meta_file, emb_file, config=config)
 
     def extract(
         self,
         notes: pd.DataFrame | Iterable[str],
-        system_message_extract: str = PROMPTS["system_message_I"],
-        system_message_map: str = PROMPTS["system_message_II"],
+        system_message_extract: str | None = None,
+        system_message_map: str | None = None,
         checkpoint_dir: Path | str | None = None,
         notes_checkpoint_every: int = 20,
         mapping_checkpoint_every: int = 50,
@@ -119,8 +159,10 @@ class RAGHPO:
             or a list of note strings.
         system_message_extract:
             System prompt for phenotype extraction from notes (notebook: system_message_I).
+            Defaults to the prompt of the pipeline config.
         system_message_map:
             System prompt for mapping phrases to HPO candidates (notebook: system_message_II).
+            Defaults to the prompt of the pipeline config.
         checkpoint_dir:
             If given, progress is checkpointed there so a failed run can be
             continued with extract_from_checkpoint(). Must not already hold
@@ -145,36 +187,24 @@ class RAGHPO:
         if not isinstance(notes, pd.DataFrame):
             notes = pd.DataFrame({"clinical_note": list(notes)})
         state = store.empty_state()
-        state["input"] = self._validate_input(notes)
+        state["input"] = self._validate_input(notes, clean=self._config.clean_notes)
         store.save(state, ["input"])
 
         res_df = self._run_pipeline(
             state,
             store,
-            system_message_extract,
-            system_message_map,
+            system_message_extract or self._config.system_message_extract,
+            system_message_map or self._config.system_message_map,
             notes_checkpoint_every,
             mapping_checkpoint_every,
         )
-
-        out = defaultdict(list)
-        for row in res_df.to_dict(orient="records"):
-            for hit in row["HPO_Terms"]:
-                out[row["patient_id"]].append(
-                    Hit(
-                        phrase=hit["phrase"],
-                        category=hit["category"],
-                        hpo_id=hit["HPO_Term"],
-                    )
-                )
-
-        return out
+        return self._to_hits(res_df)
 
     def extract_from_checkpoint(
         self,
         checkpoint_dir: Path | str,
-        system_message_extract: str,
-        system_message_map: str,
+        system_message_extract: str | None = None,
+        system_message_map: str | None = None,
         notes_checkpoint_every: int = 20,
         mapping_checkpoint_every: int = 50,
     ) -> dict[str, list[Hit]]:
@@ -199,22 +229,34 @@ class RAGHPO:
         res_df = self._run_pipeline(
             state,
             store,
-            system_message_extract,
-            system_message_map,
+            system_message_extract or self._config.system_message_extract,
+            system_message_map or self._config.system_message_map,
             notes_checkpoint_every,
             mapping_checkpoint_every,
         )
+        return self._to_hits(res_df)
 
+    @staticmethod
+    def _to_hits(res_df: pd.DataFrame) -> dict[str, list[Hit]]:
+        """One Hit per HPO ID; a phrase mapped to "HP:1, HP:2" (paper mapping) gives two."""
         out = defaultdict(list)
         for row in res_df.to_dict(orient="records"):
             for hit in row["HPO_Terms"]:
-                out[row["patient_id"]].append(
-                    Hit(
-                        phrase=hit["phrase"],
-                        category=hit["category"],
-                        hpo_id=hit["HPO_Term"],
-                    )
+                hpo = hit["HPO_Term"]
+                ids = (
+                    [h.strip() for h in hpo.split(",")]
+                    if isinstance(hpo, str)
+                    else [hpo]
                 )
+                for hpo_id in ids:
+                    if hpo_id:
+                        out[row["patient_id"]].append(
+                            Hit(
+                                phrase=hit["phrase"],
+                                category=hit["category"],
+                                hpo_id=hpo_id,
+                            )
+                        )
         return out
 
     @staticmethod
@@ -255,7 +297,17 @@ class RAGHPO:
     def _ensure_index(self):
         if self._index is not None:
             return
-        docs, emb_matrix = self._load_vector_db(self._meta_path, self._vec_path)
+        docs, emb_matrix, variant = self._load_vector_db(
+            self._meta_path, self._vec_path
+        )
+        if variant is not None and variant != self._config.variant:
+            logger.warning(
+                "Vector database %s was built with variant %r but the pipeline config "
+                "is %r; rebuild it with the matching variant to reproduce that setup.",
+                self._meta_path,
+                variant,
+                self._config.variant,
+            )
         self._index = self._create_faiss_index(emb_matrix, metric="cosine")
         self._docs = docs
         self._cluster_index = self._build_cluster_index(docs)
@@ -303,10 +355,16 @@ class RAGHPO:
         df["HPO_Term"] = df["HPO_Term"].astype(object)
 
         if not df.empty:
+            if self._config.local_match == "exact":
+                match = lambda phrase, metadata: self._exact_match_paper(  # noqa: E731
+                    phrase, metadata
+                )
+            else:
+                match = lambda phrase, metadata: self._extract_hpo_term(  # noqa: E731
+                    phrase, metadata, self._cluster_index
+                )
             df["HPO_Term"] = [
-                hp
-                if isinstance(hp, str)
-                else self._extract_hpo_term(phrase, metadata, self._cluster_index)
+                hp if isinstance(hp, str) else match(phrase, metadata)
                 for phrase, metadata, hp in zip(
                     df["phrase"], df["unique_metadata"], df["HPO_Term"]
                 )
@@ -333,7 +391,14 @@ class RAGHPO:
 
         logger.info("Generating HPO for %d entries...", len(todo))
         for n, idx in enumerate(todo):
-            rec = self._generate_hpo_terms(non_ex.loc[[idx]], system_message).iloc[0]
+            if self._config.mapping_style == "paper":
+                rec = self._generate_hpo_terms_paper(
+                    non_ex.loc[[idx]], system_message
+                ).iloc[0]
+            else:
+                rec = self._generate_hpo_terms(non_ex.loc[[idx]], system_message).iloc[
+                    0
+                ]
             hp = rec["HPO_Terms"][0]["HPO_Term"]
             non_ex.loc[idx, "llm_parse_reason"] = rec["llm_parse_reason"]
             non_ex.loc[idx, "raw_llm_resp"] = rec["raw_llm_resp"]
@@ -455,9 +520,12 @@ class RAGHPO:
             )
 
     def _embed_query(self, text: str, metric: str = "cosine"):
-        vec = np.ascontiguousarray(
-            np.asarray(self._embedding_model.encode_queries([text]), dtype=np.float32)
+        encode = (
+            self._embedding_model.encode_queries
+            if self._config.use_query_encoder
+            else self._embedding_model.encode
         )
+        vec = np.ascontiguousarray(np.asarray(encode([text]), dtype=np.float32))
         if vec.ndim == 1:
             vec = vec.reshape(1, -1)
         if metric == "cosine":
@@ -510,14 +578,15 @@ class RAGHPO:
         return parsed.get("phenotypes", [])
 
     @staticmethod
-    def _validate_input(df: pd.DataFrame) -> pd.DataFrame:
+    def _validate_input(df: pd.DataFrame, clean: bool = True) -> pd.DataFrame:
         if "clinical_note" not in df.columns:
             raise KeyError("Missing required column: 'clinical_note'.")
         df = df.dropna(subset=["clinical_note"]).copy()
         df["clinical_note"] = df["clinical_note"].astype(str)
 
         # Clean all clinical notes to prevent encoding-related bugs
-        df["clinical_note"] = df["clinical_note"].apply(RAGHPO._clean_note)
+        if clean:
+            df["clinical_note"] = df["clinical_note"].apply(RAGHPO._clean_note)
         if "patient_id" not in df.columns:
             df = df.reset_index(drop=True)
             df["patient_id"] = df.index + 1
@@ -578,6 +647,62 @@ class RAGHPO:
                 }
             ]
         )
+
+    def _generate_hpo_terms_paper(
+        self, df_row: pd.DataFrame, system_message: str
+    ) -> pd.DataFrame:
+        """Mapping step of the published pipeline (PoseyPod/RAG-HPO commit 25c1ea7).
+
+        The candidates go to the LLM as plain text, and every HP ID in the reply is
+        kept, joined by ", ". There is no local fallback.
+        """
+        phrase = df_row["phrase"].iloc[0]
+        original = df_row["original_sentence"].iloc[0]
+        metadata_list = df_row["unique_metadata"].iloc[0] or []
+
+        context = "\n".join(
+            f"- {m.get('phrase') or m.get('info')} ({m['hp_id']})"
+            for m in metadata_list
+            if m.get("hp_id")
+        )
+        message = (
+            f"Query: {phrase}\n"
+            f"Original Sentence: {original}\n"
+            f"{_PAPER_CONTEXT_HEADER}\n"
+            f"{context}"
+        )
+        resp = self._llm_client.query(message, system_message)
+
+        ids = list(dict.fromkeys(_HP_ID_PATTERN.findall(resp or "")))
+        if self._config.restrict_to_candidates:
+            allowed = {m.get("hp_id") for m in metadata_list}
+            ids = [i for i in ids if i in allowed]
+        hpo_id = ", ".join(ids) or None
+
+        return pd.DataFrame(
+            [
+                {
+                    "HPO_Terms": [{"phrase": phrase, "HPO_Term": hpo_id}],
+                    "raw_llm_resp": resp,
+                    "llm_parse_reason": "ok" if ids else "no_hpo_found",
+                }
+            ]
+        )
+
+    @staticmethod
+    def _exact_match_paper(phrase: str, metadata_list: list) -> str | None:
+        """Local match of the published pipeline: the phrase, lower-cased and without
+        punctuation, must equal one of its own retrieved candidates."""
+        if not isinstance(metadata_list, list) or not metadata_list:
+            return None
+        cp = _paper_match_clean(phrase)
+        if not cp:
+            return None
+        for m in metadata_list:
+            term = m.get("phrase") or m.get("info")
+            if term and _paper_match_clean(term) == cp:
+                return m.get("hp_id")
+        return None
 
     @staticmethod
     def _parse_llm_mapping(
@@ -694,8 +819,21 @@ class RAGHPO:
 
     def _process_row(self, clinical_note: str, system_message: str) -> pd.DataFrame:
         # Clean the clinical note before sending to the LLM
-        clinical_note = RAGHPO._clean_note(clinical_note)
+        if self._config.clean_notes:
+            clinical_note = RAGHPO._clean_note(clinical_note)
         raw = self._llm_client.query(clinical_note, system_message)
+
+        if self._config.variant == "paper":
+            findings = self._extract_findings_paper(raw)
+            if not findings:
+                return pd.DataFrame(columns=_FINDING_COLS)
+            df = self._process_findings(findings, clinical_note)
+            # the notebook embedded the phrase as written, then lower-cased it
+            df["phrase"] = df["phrase"].str.lower()
+            for col in _FINDING_COLS:
+                if col not in df.columns:
+                    df[col] = np.nan
+            return df
 
         # Try to parse findings robustly
         findings = self._extract_findings(raw)
@@ -737,14 +875,61 @@ class RAGHPO:
                 df[col] = np.nan
         return df
 
+    @staticmethod
+    def _extract_findings_paper(response: str) -> list[dict]:
+        """Parse the 2024 extraction prompt's reply: ``{"findings": ["...", ...]}``.
+
+        As in the paper notebook, every finding is kept; the prompt already tells the
+        LLM to leave out negatives, normal findings and family history.
+        """
+        if not response:
+            return []
+        text = response.replace("```", "")
+        start, end = text.find("{"), text.rfind("}")
+        data = None
+        if start != -1 and end > start:
+            try:
+                data = json.loads(text[start : end + 1])
+            except json.JSONDecodeError:
+                data = None
+        if isinstance(data, dict):
+            items = data.get("findings", [])
+        else:
+            try:
+                items = json.loads(text.strip())
+            except json.JSONDecodeError:
+                return []
+        if not isinstance(items, list):
+            return []
+
+        findings = []
+        for item in items:
+            if isinstance(item, dict):
+                item = next(
+                    (
+                        item[k]
+                        for k in ("phrase", "finding", "term", "text")
+                        if isinstance(item.get(k), str)
+                    ),
+                    None,
+                )
+            if isinstance(item, str) and item.strip():
+                findings.append({"phrase": item, "category": "Abnormal"})
+        return findings
+
     def _process_findings(
-        self, findings, clinical_note: str, metric: str = "cosine", keep_top: int = 15
+        self,
+        findings,
+        clinical_note: str,
+        metric: str = "cosine",
+        keep_top: int | None = None,
     ) -> pd.DataFrame:
         """
         Processes findings and returns DataFrame with phrase, category,
         metadata, sentence, patient_id.
         - keep_top: number of unique metadata entries to retrieve.
         """
+        keep_top = keep_top or self._config.n_candidates
         sentences = [s.strip() for s in clinical_note.split(".") if s.strip()]
         rows = []
 
@@ -761,10 +946,11 @@ class RAGHPO:
                 query_vec=qv,
                 index=self._index,
                 docs=self._docs,
-                top_k=500,
+                top_k=self._config.search_k,
                 similarity_threshold=0.35,
                 min_unique=keep_top,
                 max_unique=keep_top,
+                dedupe_by=self._config.dedupe_candidates_by,
             )
 
             # Find the best-matching sentence by word overlap
@@ -797,9 +983,13 @@ class RAGHPO:
         similarity_threshold: float = 0.35,
         min_unique: int = 15,
         max_unique: int = 20,
+        dedupe_by: str = "hp_id",
     ) -> list[dict[str, Any]]:
         """
         Single-pass hybrid retrieval: token overlap, threshold, fill to min_unique.
+
+        dedupe_by="hp_id" keeps at most one phrase per HPO term; "phrase" keeps every
+        distinct (phrase, HPO ID) pair, as the published pipeline did.
         """
         clean_tokens = set(_WORD_PATTERN.findall(phrase.lower()))
         dists, idxs = index.search(query_vec, top_k)
@@ -815,10 +1005,11 @@ class RAGHPO:
                 continue
             doc = docs[idx]
             hp = doc.get("hp_id")
-            if not hp or hp in seen_hp:
+            info = doc.get("info", "") or ""
+            key = (hp, info) if dedupe_by == "phrase" else hp
+            if not hp or key in seen_hp:
                 continue
 
-            info = doc.get("info", "") or ""
             token_overlap = bool(
                 clean_tokens & set(_WORD_PATTERN.findall(info.lower()))
             )
@@ -829,7 +1020,7 @@ class RAGHPO:
                 or sim >= similarity_threshold
                 or len(results) < min_unique
             ):
-                seen_hp.add(hp)
+                seen_hp.add(key)
                 results.append(
                     {
                         "hp_id": hp,
@@ -857,7 +1048,7 @@ class RAGHPO:
     @staticmethod
     def _load_vector_db(
         meta_path: Path, vec_path: Path
-    ) -> tuple[list[HPODoc], NDArray[np.float32]]:
+    ) -> tuple[list[HPODoc], NDArray[np.float32], str | None]:
         if not os.path.exists(meta_path):
             raise FileNotFoundError(f"{meta_path} not found. Compute embeddings first.")
         if not os.path.exists(vec_path):
@@ -868,6 +1059,7 @@ class RAGHPO:
                 combined = json.load(f)
                 constants = combined.get("constants", {})
                 entries = combined.get("entries", [])
+                variant = combined.get("variant")
         except Exception as e:
             raise IOError(
                 f"Could not load {meta_path}. Please, compute embeddings before using HPO RAG"
@@ -907,4 +1099,4 @@ class RAGHPO:
                 }
             )
 
-        return docs, emb_matrix
+        return docs, emb_matrix, variant

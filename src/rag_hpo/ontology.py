@@ -19,6 +19,10 @@ class Ontology:
         """Returns a list of all ontology terms."""
         return self._inner.terms()
 
+    def get_term(self, term_id: str):
+        """Return the pronto term for term_id; raises KeyError if unknown."""
+        return self._inner[term_id]
+
     def root_to_node_paths(self, term_id: str) -> list[str]:
         """
         Return all paths from ROOT_ID → ... → hp_id.

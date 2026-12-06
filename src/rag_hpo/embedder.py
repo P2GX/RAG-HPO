@@ -1,15 +1,18 @@
 import json
 import logging
 import re
+from importlib.resources import files
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
+import pandas as pd
 import pronto
 
 from rag_hpo.embedding_model import EmbeddingModel
 from rag_hpo._hpo_df_builder import HPODataframeBuilder
 from rag_hpo.ontology import Ontology
+from rag_hpo.paper_dictionary import load_paper_dictionary
 from rag_hpo.utils import _clean_text
 
 logger = logging.getLogger(__name__)
@@ -37,7 +40,13 @@ class Embedder:
         self._batch_size = batch_size
 
     def build_vector_db(
-        self, ontology: pronto.Ontology, hp_meta_file: Path, emb_file: Path
+        self,
+        ontology: pronto.Ontology,
+        hp_meta_file: Path,
+        emb_file: Path,
+        variant: Literal["current", "paper"] = "current",
+        addons_csv: Path | str | None | Literal["bundled"] = "bundled",
+        dictionary: Path | str | None | Literal["published"] = "published",
     ) -> None:
         """
         Embed HPO term phrases and write the vector database to disk.
@@ -58,6 +67,18 @@ class Embedder:
             emb_file: Path to write the embeddings to. Overwritten if it exists.
                 Should end in ``.npz``; otherwise numpy appends the suffix.
 
+            variant: ``"current"`` (label and synonyms, one row per path to the
+                root) or ``"paper"`` (the phrases of the published benchmark, one
+                row per unique phrase).
+            dictionary: ``"paper"`` only. ``"published"`` uses the phrase
+                dictionary published with the paper (downloaded and cached on
+                first use, see ``rag_hpo.paper_dictionary``); a path uses a local
+                copy of it; ``None`` rebuilds the phrases from ``ontology`` plus
+                ``addons_csv`` instead.
+            addons_csv: ``"paper"`` with ``dictionary=None`` only. Extra phrases
+                with columns ``HP_ID`` and ``info``. ``"bundled"`` uses the
+                ``HPO_addons.csv`` published with the paper; ``None`` uses none.
+
         Raises:
             ValueError: If ``hpo_df`` is empty.
             KeyError: If ``hpo_df`` is missing a required column.
@@ -67,10 +88,23 @@ class Embedder:
         infos: list[str] = []
 
         ontology = Ontology(ontology)
-        hpo_df = HPODataframeBuilder(ontology).build_hpo_dataframe()
+        builder = HPODataframeBuilder(ontology)
+        phrase_source = "ontology"
+        if variant == "paper" and dictionary is not None:
+            path = None if dictionary == "published" else dictionary
+            hpo_df = builder.build_dataframe_from_phrases(load_paper_dictionary(path))
+            phrase_source = "paper_dictionary"
+        elif variant == "paper":
+            hpo_df = builder.build_paper_dataframe(self._load_addons(addons_csv))
+            phrase_source = "ontology+addons"
+        elif variant == "current":
+            hpo_df = builder.build_hpo_dataframe()
+        else:
+            raise ValueError(f"Unknown variant {variant!r}; use 'current' or 'paper'")
 
         for row in hpo_df.to_dict(orient="records"):
-            info = _clean_text(row["phrase"])
+            # paper phrases are already cleaned the way the paper notebook did it
+            info = row["phrase"] if variant == "paper" else _clean_text(row["phrase"])
             infos.append(info)
             entries.append(
                 {
@@ -98,6 +132,8 @@ class Embedder:
 
         combined = {
             "model": self._model.model_name,
+            "variant": variant,
+            "phrase_source": phrase_source,
             "constants": constants,
             "entries": entries,
         }
@@ -108,6 +144,19 @@ class Embedder:
         logger.info(
             "Saved %d embeddings → %s, %s", len(entries), hp_meta_file, emb_file
         )
+
+    @staticmethod
+    def _load_addons(addons_csv) -> pd.DataFrame | None:
+        if addons_csv is None:
+            return None
+        if addons_csv == "bundled":
+            with (
+                files("rag_hpo.data")
+                .joinpath("HPO_addons.csv")
+                .open("r", encoding="utf-8") as f
+            ):
+                return pd.read_csv(f, dtype=str)
+        return pd.read_csv(addons_csv, dtype=str)
 
     def _direction(self, info: str) -> int:
         if self._NEG_PATTERN.search(info):
