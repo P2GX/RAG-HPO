@@ -25,6 +25,7 @@ from rag_hpo.embedding_model import EmbeddingModel
 from rag_hpo.hit import Hit
 from rag_hpo.hpo_doc import HPODoc
 from rag_hpo.llm_client import ILLMClient
+from rag_hpo.span import locate_spans
 from rag_hpo.utils import (
     _JSON_OBJECT_PATTERN,
     _NON_ASCII_PATTERN,
@@ -44,6 +45,8 @@ _FINDING_COLS = [
     "unique_metadata",
     "original_sentence",
     "patient_id",
+    "start",
+    "end",
 ]
 _HP_ID_PATTERN = re.compile(r"HP:\d+")
 _PUNCT_TABLE = str.maketrans("", "", string.punctuation)
@@ -51,6 +54,13 @@ _PAPER_CONTEXT_HEADER = (
     "Context: The following related information is available to assist in "
     "determining the appropriate HPO terms:"
 )
+
+
+def _span_or_none(start, end) -> tuple[int | None, int | None]:
+    """Offsets as ints, or (None, None) when missing (NaN after a DataFrame round trip)."""
+    if start is None or end is None or pd.isna(start) or pd.isna(end):
+        return None, None
+    return int(start), int(end)
 
 
 def _paper_match_clean(text: str) -> str:
@@ -248,6 +258,7 @@ class RAGHPO:
                     if isinstance(hpo, str)
                     else [hpo]
                 )
+                start, end = _span_or_none(hit.get("start"), hit.get("end"))
                 for hpo_id in ids:
                     if hpo_id:
                         out[row["patient_id"]].append(
@@ -255,6 +266,8 @@ class RAGHPO:
                                 phrase=hit["phrase"],
                                 category=hit["category"],
                                 hpo_id=hpo_id,
+                                start=start,
+                                end=end,
                             )
                         )
         return out
@@ -329,7 +342,13 @@ class RAGHPO:
         parts = [state["combined"]] if state["combined"] is not None else []
         for n, i in enumerate(todo):
             row = inp.iloc[i]
-            res = self._process_row(row["clinical_note"], system_message)
+            # Spans refer to the note as the user passed it; checkpoints written
+            # before spans existed have no "source_note" column.
+            res = self._process_row(
+                row["clinical_note"],
+                system_message,
+                source_note=row.get("source_note", row["clinical_note"]),
+            )
             if not res.empty:
                 res["patient_id"] = row["patient_id"]
                 parts.append(res)
@@ -415,11 +434,16 @@ class RAGHPO:
 
         merged = pd.concat([state["exact"], state["non_exact"]], ignore_index=True)
         merged = merged.dropna(subset=["HPO_Term"])
+        for col in ("start", "end"):  # checkpoints from before spans existed
+            if col not in merged.columns:
+                merged[col] = None
         if merged.empty:
             final = pd.DataFrame(columns=["patient_id", "HPO_Terms"])
         else:
             final = (
-                merged.groupby("patient_id")[["phrase", "category", "HPO_Term"]]
+                merged.groupby("patient_id")[
+                    ["phrase", "category", "HPO_Term", "start", "end"]
+                ]
                 .apply(lambda g: g.to_dict("records"))
                 .reset_index(name="HPO_Terms")
             )
@@ -583,6 +607,8 @@ class RAGHPO:
             raise KeyError("Missing required column: 'clinical_note'.")
         df = df.dropna(subset=["clinical_note"]).copy()
         df["clinical_note"] = df["clinical_note"].astype(str)
+        # Keep the note as given: hit spans are offsets into it, not the cleaned text.
+        df["source_note"] = df["clinical_note"]
 
         # Clean all clinical notes to prevent encoding-related bugs
         if clean:
@@ -817,7 +843,18 @@ class RAGHPO:
             if isinstance(v, str) and v.startswith("HP:"):
                 yield k, v
 
-    def _process_row(self, clinical_note: str, system_message: str) -> pd.DataFrame:
+    def _process_row(
+        self, clinical_note: str, system_message: str, source_note: str | None = None
+    ) -> pd.DataFrame:
+        """
+        Extract findings from one note and retrieve their candidates.
+
+        source_note:
+            The note as the user passed it, which ``start``/``end`` of each finding
+            refer to. Defaults to ``clinical_note``.
+        """
+        if source_note is None:
+            source_note = clinical_note
         # Clean the clinical note before sending to the LLM
         if self._config.clean_notes:
             clinical_note = RAGHPO._clean_note(clinical_note)
@@ -828,6 +865,7 @@ class RAGHPO:
             if not findings:
                 return pd.DataFrame(columns=_FINDING_COLS)
             df = self._process_findings(findings, clinical_note)
+            self._add_spans(df, source_note)
             # the notebook embedded the phrase as written, then lower-cased it
             df["phrase"] = df["phrase"].str.lower()
             for col in _FINDING_COLS:
@@ -870,10 +908,22 @@ class RAGHPO:
             return pd.DataFrame(columns=_FINDING_COLS)
 
         df = self._process_findings(findings, clinical_note)
+        self._add_spans(df, source_note)
         for col in _FINDING_COLS:
             if col not in df.columns:
                 df[col] = np.nan
         return df
+
+    @staticmethod
+    def _add_spans(df: pd.DataFrame, note: str) -> None:
+        """Add ``start``/``end`` columns: where each phrase occurs in ``note``."""
+        if df.empty:
+            df["start"] = pd.Series(dtype=object)
+            df["end"] = pd.Series(dtype=object)
+            return
+        spans = locate_spans(note, df["phrase"].tolist())
+        df["start"] = pd.Series([s[0] if s else None for s in spans], dtype=object)
+        df["end"] = pd.Series([s[1] if s else None for s in spans], dtype=object)
 
     @staticmethod
     def _extract_findings_paper(response: str) -> list[dict]:
